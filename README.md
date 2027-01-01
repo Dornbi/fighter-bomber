@@ -9,14 +9,7 @@ This is a fun little, probably somewhat controversial idea:
 
 Unlike *Stunt Car Racer* (whose clock is frame-based), *Fighter Bomber*'s simulation clock is **timer-based** (driven by the 50 Hz PAL raster IRQ, saturating at `$FF` ticks per frame). Because the original 1989 engine runs around ~2 FPS, its delta-time frequently saturates and plays in slow motion; at 5–8+ FPS the optimized build flies at true real-time speed and dramatically smoother.
 
-### Side-by-Side Comparison Video
-
-Original 1989 build (left) vs. Optimized build (right), captured at 50 fps in cycle-accurate PAL `x64sc` with live FPS readout across 5 scripted flights (`air30k_tornado`, `bridge_f4e`, `runway_f111`, `tactical_mig27`, `external_f111`):
-
-- [fighter_bomber_comparison.mp4](build/fighter_bomber_comparison.mp4) (H.264 MP4)
-- [fighter_bomber_comparison.mov](build/fighter_bomber_comparison.mov) (QuickTime MOV)
-
-> **Note:** Because *Fighter Bomber* is copyrighted software, this repository does not distribute the game binary or disassembly. A self-contained Python 3 BPS patcher (similar to [`Dornbi/scracer`](https://github.com/Dornbi/scracer)) will be added here so you can patch your own original `.d64` disk image locally.
+https://github.com/user-attachments/assets/eee21842-3a5b-43a9-8a0b-8476fc6cece4
 
 ## Goal
 
