@@ -1,0 +1,1520 @@
+#!/usr/bin/env python3
+"""
+Fighter Bomber (C64 PAL) — Self-Contained Optimization Patcher
+
+Takes your original `FighterBomber-TRI.d64` disk image, unpacks all original
+cracktro/cruncher/stream layers in pure Python, strips the cracktros and F4CG
+text, applies the embedded BPS optimization patches (with full CRC32
+verification), and writes a clean, playable, optimized 1541 `.d64` image.
+
+Zero external dependencies (Python 3 standard library only — no VICE, c1541,
+or 64tass required). Contains no original copyrighted game assets.
+
+Usage:
+  python3 fighter_bomber_patcher.py FighterBomber-TRI.d64
+  python3 fighter_bomber_patcher.py FighterBomber-TRI.d64 -o FighterBomber-opt.d64
+"""
+import argparse
+import base64
+import hashlib
+import os
+import struct
+import sys
+import zlib
+
+EXPECTED_D64_SHA256 = "6a67519b2cf0d0fcba7eb6803aa5a9b315dd614f8e37e07da449ba3a0f2b5380"
+EXPECTED_BOOT_BLOBS_SHA256 = "af2d8f69a01cdc3a4f866e1a32d37aae8765e07e9397cc14dac3d2f8778cfce3"
+EXPECTED_S1_ORIG_SHA256 = "a865787fc53ea01b31a6650f4f01afd29a8c8a3f70c2b21cefaf4befeb43f88a"
+EXPECTED_M1_ORIG_SHA256 = "eb117088002ce249a4b77486bf1aca1993b3f21d979d2045ceea524ded1a05b3"
+EXPECTED_G1_ORIG_SHA256 = "5c5b4be5e7ca40c11b6d70e8fa864da94fcc6f11a0961f33edb5f989aed25ef2"
+
+EXPECTED_BOOT_PRG_SHA256 = "c783140eb362370f6a2985fc8cc525ef49b87c5169d2748c1a951c9c5bb3f39b"
+EXPECTED_S1_PRG_SHA256 = "db21ed9a54f86758349cd596c0457673f28dd1b93acfee0e027b2328c29e851b"
+EXPECTED_M1_PRG_SHA256 = "8c478e585630bd220e90130f100e1eb286972a01a14096cc8c60e32160c6f523"
+EXPECTED_G1_PRG_SHA256 = "194b8c0b4fdb45deed76331bb807727eab01222e94e3224acc47eef1ed92fca3"
+
+# Pre-assembled clean boot relocator stub ($0801..blob_1000, 233 bytes,
+# assembled from src/boot/boot_prg.asm — contains zero original game data).
+BOOT_STUB_B64 = (
+    "AQgLCAoAnjIwNjEAAAB4qTaFAan4hfupgIX8qQCF/an/hf6iAakAIKYIqRuF+6l+hfypAIX9qc2F"
+    "/qICqd0gpgipG4X7qTGF/KkAhf2pgIX+ok2pACCmCKn4hfupCIX8qQCF/alAhf6iKKkjIKYIqeiF"
+    "+6kIhfypAIX9qRCF/qIAqRAgpgipEIX9qRCF/qIvqfAgyAipI4X9qWiF/qIXqd0gyAhMABBIoADg"
+    "APAOsfuR/cjQ+eb85v7K0PJoqvAIsfuR/cjK0PhgSKkAoADgAPAKkf3I0Pvm/srQ9miq8AipAJH9"
+    "yMrQ+mA="
+)
+
+# zlib-compressed BPS1 patch for S1 low RAM ($0800-$CCFF, strips F4CG crack text).
+BPS_S1_ZLIB_B64 = (
+    "eNpzCgg2ZOBsAqIGi7iueWLRDY0K7xKEmudpCje3KiiwHJv7aJpC7Yp7X3r/B10GAF2aEqk="
+)
+
+# zlib-compressed BPS1 patch for G1 ($0800-$CCFF + $D000-$FEFF, all 63 optimization loops).
+BPS_G1_ZLIB_B64 = (
+    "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"
+)
+
+# Standard 35-track 1541 D64 geometry (683 sectors total, 664 free on empty disk)
+SPT = [0] + [21] * 17 + [19] * 7 + [18] * 6 + [17] * 5
+TRACK_OFF = [0]
+_off = 0
+for _t in range(1, 36):
+    TRACK_OFF.append(_off)
+    _off += SPT[_t] * 256
+D64_SIZE = _off  # 174,848 bytes
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure-Python 1541 D64 reader & writer
+# ---------------------------------------------------------------------------
+
+def d64_get_sector(d64: bytes, track: int, sector: int) -> bytes:
+    if not (1 <= track <= 35) or not (0 <= sector < SPT[track]):
+        raise ValueError(f"Invalid D64 track/sector: T{track} S{sector}")
+    off = TRACK_OFF[track] + sector * 256
+    return d64[off : off + 256]
+
+
+def d64_list_prgs(d64: bytes) -> list[tuple[bytes, int, int]]:
+    """Return list of (petscii_name_stripped, start_track, start_sector) for closed PRGs."""
+    if len(d64) not in (174848, 175531):
+        raise ValueError(f"Unsupported D64 size: {len(d64)} bytes (expected 174848)")
+    bam = d64_get_sector(d64, 18, 0)
+    t, s = bam[0], bam[1]
+    if t == 0:
+        t, s = 18, 1
+    out: list[tuple[bytes, int, int]] = []
+    visited = set()
+    while t != 0 and (t, s) not in visited:
+        visited.add((t, s))
+        sec = d64_get_sector(d64, t, s)
+        for i in range(8):
+            e = sec[i * 32 : (i + 1) * 32]
+            if (e[2] & 0x87) == 0x82:  # closed PRG
+                name = e[5:21].rstrip(b"\xa0")
+                out.append((name, e[3], e[4]))
+        t, s = sec[0], sec[1]
+    return out
+
+
+def d64_read_chain(d64: bytes, ft: int, fs: int) -> bytes:
+    out = bytearray()
+    t, s = ft, fs
+    visited = set()
+    while t != 0:
+        if (t, s) in visited:
+            raise ValueError("Corrupt D64 sector chain (loop detected)")
+        visited.add((t, s))
+        sec = d64_get_sector(d64, t, s)
+        nt, ns = sec[0], sec[1]
+        if nt == 0:
+            out.extend(sec[2 : ns + 1])
+            break
+        out.extend(sec[2:256])
+        t, s = nt, ns
+    return bytes(out)
+
+
+def d64_find_file(d64: bytes, prefix: bytes) -> bytes:
+    for name, ft, fs in d64_list_prgs(d64):
+        if name.upper().startswith(prefix.upper()):
+            return d64_read_chain(d64, ft, fs)
+    raise ValueError(f"PRG starting with {prefix!r} not found in D64 directory")
+
+
+def d64_build(
+    files: list[tuple[bytes, bytes]],
+    disk_name: bytes = b"FIGHTER BOMBER",
+    disk_id: bytes = b"FB",
+) -> bytes:
+    """Create a valid 35-track 1541 D64 image with the given list of (name, data) PRGs."""
+    d64 = bytearray(D64_SIZE)
+    free = [[]] + [[True] * SPT[t] for t in range(1, 36)]
+    # Reserve Track 18 Sector 0 (BAM) and Sector 1 (Directory)
+    free[18][0] = False
+    free[18][1] = False
+
+    # Standard 1541 allocation order: outward from Track 18 (17, 19, 16, 20, ...)
+    track_order: list[int] = []
+    for d in range(1, 18):
+        if 18 - d >= 1:
+            track_order.append(18 - d)
+        if 18 + d <= 35:
+            track_order.append(18 + d)
+
+    dir_entries: list[bytes] = []
+    for fname, payload in files:
+        chunks = [payload[i : i + 254] for i in range(0, len(payload), 254)] or [b""]
+        allocated: list[tuple[int, int]] = []
+        # Pick first track in track_order that has free sectors
+        t_idx = 0
+        next_sec = 0
+        for _ in chunks:
+            while t_idx < len(track_order) and not any(free[track_order[t_idx]]):
+                t_idx += 1
+                next_sec = 0
+            if t_idx >= len(track_order):
+                raise RuntimeError("Files do not fit on a 35-track D64")
+            tr = track_order[t_idx]
+            s = next_sec % SPT[tr]
+            while not free[tr][s]:
+                s = (s + 1) % SPT[tr]
+            free[tr][s] = False
+            allocated.append((tr, s))
+            next_sec = (s + 10) % SPT[tr]
+
+        for i, ((tr, s), chunk) in enumerate(zip(allocated, chunks)):
+            sec = bytearray(256)
+            if i + 1 < len(allocated):
+                sec[0], sec[1] = allocated[i + 1]
+            else:
+                sec[0] = 0
+                sec[1] = len(chunk) + 1
+            sec[2 : 2 + len(chunk)] = chunk
+            off = TRACK_OFF[tr] + s * 256
+            d64[off : off + 256] = sec
+
+        entry = bytearray(32)
+        entry[2] = 0x82  # closed PRG
+        entry[3], entry[4] = allocated[0]
+        padded = fname[:16].ljust(16, b"\xa0")
+        entry[5:21] = padded
+        nblk = len(allocated)
+        entry[30] = nblk & 0xFF
+        entry[31] = (nblk >> 8) & 0xFF
+        dir_entries.append(bytes(entry))
+
+    # Build BAM (Track 18 Sector 0)
+    bam = bytearray(256)
+    bam[0] = 18
+    bam[1] = 1
+    bam[2] = 0x41  # DOS version 'A'
+    bam[3] = 0x00
+    for tr in range(1, 36):
+        bits = 0
+        cnt = 0
+        for s in range(SPT[tr]):
+            if free[tr][s]:
+                bits |= 1 << s
+                cnt += 1
+        bo = 4 + (tr - 1) * 4
+        bam[bo] = cnt
+        bam[bo + 1] = bits & 0xFF
+        bam[bo + 2] = (bits >> 8) & 0xFF
+        bam[bo + 3] = (bits >> 16) & 0xFF
+    bam[0x90:0xA0] = disk_name[:16].ljust(16, b"\xa0")
+    bam[0xA0:0xA2] = b"\xa0\xa0"
+    bam[0xA2:0xA4] = disk_id[:2].ljust(2, b"\xa0")
+    bam[0xA4] = 0xA0
+    bam[0xA5:0xA7] = b"2A"
+    bam[0xA7:0xAB] = b"\xa0\xa0\xa0\xa0"
+    d64[TRACK_OFF[18] : TRACK_OFF[18] + 256] = bam
+
+    # Build Directory (Track 18 Sector 1, up to 8 entries)
+    dir_sec = bytearray(256)
+    dir_sec[0] = 0x00
+    dir_sec[1] = 0xFF
+    for i, ent in enumerate(dir_entries):
+        e = bytearray(ent)
+        if i == 0:
+            e[0], e[1] = 0x00, 0xFF
+        dir_sec[i * 32 : (i + 1) * 32] = e
+    d64[TRACK_OFF[18] + 256 : TRACK_OFF[18] + 512] = dir_sec
+    return bytes(d64)
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure-Python unpacker for FighterBomber-TRI `fighter bomber` boot PRG
+#    (Layer 1 Triad XOR -> Layer 2 Time-Cruncher -> Layer 3 LZ -> Layer 4 HSCG)
+# ---------------------------------------------------------------------------
+
+def unpack_tri_boot(fb_prg: bytes) -> bytes:
+    """Unpack the 4 Triad/F4CG/HSCG layers and return concatenated 5 clean boot blobs."""
+    if len(fb_prg) < 4 or fb_prg[0] != 0x01 or fb_prg[1] != 0x08:
+        raise ValueError("Unexpected load address on `fighter bomber` PRG (expected $0801)")
+    raw = fb_prg[2:]
+    mem = bytearray(65536)
+    mem[0x0801 : 0x0801 + len(raw)] = raw
+
+    # Layer 1: Triad page XOR $03
+    for hi in range(0x08, 0xF0):
+        base = (hi << 8) | 0x33
+        for y in range(256):
+            if base + y < 65536:
+                mem[base + y] ^= 0x03
+
+    # Layer 2a: Triad XOR $90 + shift down to $0801
+    for i in range(0xC700):
+        mem[0x0801 + i] = mem[0x08D1 + i] ^ 0x90
+
+    # Layer 2b: Triad Time-Cruncher (2-pass packbit + RLE/ramp)
+    src_hi, dst_hi = 0x76, 0x00
+    for _ in range(0x6D):
+        src_hi = (src_hi - 1) & 0xFF
+        dst_hi = (dst_hi - 1) & 0xFF
+        s = (src_hi << 8) | 0x71
+        t = dst_hi << 8
+        for y in range(256):
+            mem[(t + y) & 0xFFFF] = mem[(s + y) & 0xFFFF]
+
+    dst, src = 0x91FE, 0x9305
+
+    def getb() -> int:
+        nonlocal src
+        src = (src + 1) & 0xFFFF
+        return mem[src]
+
+    def putb(v: int) -> None:
+        nonlocal dst
+        mem[dst] = v & 0xFF
+        dst = (dst + 1) & 0xFFFF
+
+    while True:
+        b = getb()
+        if b == 0xD1:
+            c = getb()
+            if c == 0:
+                putb(0xD1)
+            else:
+                base, cnt = c & 0xC0, c & 0x3F
+                for _ in range(cnt):
+                    e = 0
+                    for _ in range(3):
+                        x = getb()
+                        c1 = x & 1
+                        x >>= 1
+                        e = ((e << 1) | c1) & 0xFF
+                        c2 = x & 1
+                        x >>= 1
+                        e = ((e << 1) | c2) & 0xFF
+                        putb((x + base) & 0xFF)
+                    putb((e + base) & 0xFF)
+        else:
+            if (src >> 8) == 0:
+                break
+            putb(b)
+    for y in range(256):
+        mem[(dst + y) & 0xFFFF] = mem[0x91FE + y]
+
+    dst, src = 0x0801, 0x92FD
+    while True:
+        b = getb()
+        if (src >> 8) == 0:
+            break
+        if b == 0x73:
+            x = getb()
+            if x == 0:
+                n = getb()
+                v = getb()
+                for _ in range(n * 256):
+                    putb(v)
+            elif (x & 0xFC) == 0:
+                for _ in range(x):
+                    putb(0x73)
+            else:
+                v = getb()
+                for _ in range(x):
+                    putb(v)
+        elif b == 0x9A:
+            x = getb()
+            if x == 0:
+                n = getb()
+                step = getb()
+                v = getb()
+                for _ in range(n * 256):
+                    putb(v)
+                    v = (v + step) & 0xFF
+            elif (x & 0xFC) == 0:
+                for _ in range(x):
+                    putb(0x9A)
+            else:
+                step = getb()
+                v = getb()
+                for _ in range(x):
+                    v = (v + step) & 0xFF
+                    putb(v)
+        else:
+            putb(b)
+
+    # Layer 3: Triumwyrat/ADF backwards LZ decruncher
+    m3 = bytearray(65536)
+    for p in range(0x68):
+        for x in range(256):
+            m3[(0x07E8 + (p << 8) + x) & 0xFFFF] = mem[(0x11B3 + (p << 8) + x) & 0xFFFF]
+    fb, fc, fe, a7, a9 = 0x80, 0x959E, 0x6E61, 0, 0
+
+    def refill() -> int:
+        nonlocal fe, fb
+        b = m3[fe]
+        old_lo = fe & 0xFF
+        fe = (fe - 1) & 0xFFFF
+        if old_lo == 0xE7 and (fe >> 8) == 0x07:
+            raise StopIteration()
+        c = (b >> 7) & 1
+        fb = ((b << 1) | 1) & 0xFF
+        return c
+
+    def getbit() -> int:
+        nonlocal fb
+        c = (fb >> 7) & 1
+        fb = (fb << 1) & 0xFF
+        return refill() if fb == 0 else c
+
+    def getbits(n: int) -> int:
+        nonlocal a7
+        a = 0
+        a7 = 0
+        for _ in range(n):
+            c = getbit()
+            c2 = (a >> 7) & 1
+            a = ((a << 1) | c) & 0xFF
+            a7 = ((a7 << 1) | c2) & 0xFF
+        return a
+
+    def copy_bytes(f7: int, a8: int, sub_f7: bool) -> int:
+        nonlocal fc, a9
+        if sub_f7:
+            f7 = (f7 - a8) & 0xFFFF
+        if a8 != 0:
+            fc = (fc - a8) & 0xFFFF
+            for y in range(a8, 0, -1):
+                m3[(fc + y - 1) & 0xFFFF] = m3[(f7 + y) & 0xFFFF]
+        while a9 > 0:
+            val = m3[f7]
+            fc = (fc - 256) & 0xFFFF
+            f7 = (f7 - 256) & 0xFFFF
+            a9 -= 1
+            m3[(fc + 255) & 0xFFFF] = val
+            for y in range(255, 0, -1):
+                m3[(fc + y - 1) & 0xFFFF] = m3[(f7 + y) & 0xFFFF]
+        return f7
+
+    try:
+        while True:
+            if getbit() == 1:
+                if getbit() == 0:
+                    a8 = 1
+                else:
+                    a = getbits(2)
+                    if a != 3:
+                        a8 = a + 2
+                    else:
+                        a = getbits(2)
+                        if a != 3:
+                            a8 = a + 5
+                        else:
+                            a = getbits(3)
+                            if a != 7:
+                                a8 = a + 8
+                            else:
+                                a8 = getbits(12)
+                                a9 = a7
+                fe = copy_bytes(fe, a8, True)
+            if getbit() == 0:
+                if getbit() == 0:
+                    a6 = getbits(6)
+                else:
+                    a = getbits(9) + 0x40
+                    if a >= 0x100:
+                        a &= 0xFF
+                        a7 += 1
+                    a6 = a
+                a8 = 2
+            else:
+                if getbit() == 0:
+                    a8 = 3
+                else:
+                    if getbit() == 0:
+                        a8 = 4 + getbit()
+                    else:
+                        if getbit() == 0:
+                            a8 = getbits(2) + 6
+                        else:
+                            a8 = getbits(8)
+                if getbit() == 0:
+                    base_lo, base_hi, bits = 0x20, 0x00, 8
+                else:
+                    if getbit() == 0:
+                        base_lo, base_hi, bits = 0x00, 0x00, 5
+                    else:
+                        base_lo, base_hi, bits = 0x20, 0x01, 11
+                a = getbits(bits)
+                s = a + base_lo
+                a6 = s & 0xFF
+                a7 = (a7 + base_hi + (s >> 8)) & 0xFF
+            f7 = (fc + a6 + (a7 << 8) - 1) & 0xFFFF
+            copy_bytes(f7, a8, False)
+    except StopIteration:
+        pass
+
+    # Layer 4: HSCG cruncher ($3001..$959d -> $0801..$6d9d -> $1000..$ffff)
+    h = bytearray(65536)
+    h[0x0801 : 0x0801 + (0x959E - 0x3001)] = m3[0x3001:0x959E]
+    s_hi, d_hi = 0x6D, 0x00
+    while True:
+        s_hi = (s_hi - 1) & 0xFF
+        d_hi = (d_hi - 1) & 0xFF
+        s = (s_hi << 8) | 0x9E
+        t = d_hi << 8
+        for y in range(256):
+            h[(t + y) & 0xFFFF] = h[(s + y) & 0xFFFF]
+        if s_hi == 0x08:
+            break
+
+    dst, src = 0x1000, 0x9BAB
+    while True:
+        b = h[src]
+        op = (b >> 5) & 7
+        x = b & 0x1F
+        src = (src + 1) & 0xFFFF
+        if op == 0:
+            if x == 0:
+                break
+            pat = bytes(h[(src + i) & 0xFFFF] for i in range(3))
+            src = (src + 3) & 0xFFFF
+            for _ in range(x):
+                for v in pat:
+                    h[dst] = v
+                    dst = (dst + 1) & 0xFFFF
+        elif op == 2:
+            pat = bytes(h[(src + i) & 0xFFFF] for i in range(8))
+            src = (src + 8) & 0xFFFF
+            for _ in range(x if x else 256):
+                for v in pat:
+                    h[dst] = v
+                    dst = (dst + 1) & 0xFFFF
+        elif op == 1:
+            for _ in range(x if x else 256):
+                h[dst] = h[src]
+                dst = (dst + 1) & 0xFFFF
+                src = (src + 1) & 0xFFFF
+        elif op == 3:
+            hi = x
+            lo = h[src]
+            src = (src + 1) & 0xFFFF
+            cnt = hi * 256 + (lo if lo else 256)
+            for _ in range(cnt):
+                h[dst] = h[src]
+                dst = (dst + 1) & 0xFFFF
+                src = (src + 1) & 0xFFFF
+        elif op == 4:
+            hi = x
+            lo = h[src]
+            src = (src + 1) & 0xFFFF
+            v = h[src]
+            src = (src + 1) & 0xFFFF
+            cnt = hi * 256 + (lo if lo else 256)
+            for _ in range(cnt):
+                h[dst] = v
+                dst = (dst + 1) & 0xFFFF
+        elif op == 5:
+            for _ in range(x if x else 256):
+                h[dst] = 0x00
+                dst = (dst + 1) & 0xFFFF
+        elif op == 6:
+            for _ in range(x if x else 256):
+                h[dst] = 0xFF
+                dst = (dst + 1) & 0xFFFF
+        elif op == 7:
+            v = h[src]
+            src = (src + 1) & 0xFFFF
+            for _ in range(x if x else 256):
+                h[dst] = v
+                dst = (dst + 1) & 0xFFFF
+
+    s_hi, d_hi = 0xEF, 0xFF
+    while True:
+        for y in range(256):
+            h[(d_hi << 8) + y] = h[(s_hi << 8) + y]
+        s_hi -= 1
+        d_hi -= 1
+        if d_hi == 0xDF:
+            break
+
+    # Extract the 5 exact original boot segments in boot_prg.asm order
+    return bytes(
+        h[0x1000 : 0x1000 + 16]
+        + h[0x4000 : 0x4000 + 10275]
+        + h[0x8000 : 0x8000 + 19712]
+        + h[0xCD00 : 0xCD00 + 733]
+        + h[0xFF00 : 0xFF00 + 256]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Pure-Python $CE00/$CFDC 3-chunk stream decruncher & encoder
+# ---------------------------------------------------------------------------
+
+def decrunch_chunk(stream: bytes, dst_end: int, fb_init: int, mem: bytearray) -> int:
+    pos = 0
+    fb = fb_init
+    dst = dst_end
+    a7 = 0
+
+    def getbyte() -> int:
+        nonlocal pos
+        if pos >= len(stream):
+            raise StopIteration()
+        b = stream[pos]
+        pos += 1
+        return b
+
+    def getbit() -> int:
+        nonlocal fb
+        carry = (fb >> 7) & 1
+        fb = (fb << 1) & 0xFF
+        if fb == 0:
+            b = getbyte()
+            carry = (b >> 7) & 1
+            fb = ((b << 1) | 1) & 0xFF
+        return carry
+
+    def getbits(n: int) -> int:
+        nonlocal a7
+        a = 0
+        a7 = 0
+        for _ in range(n):
+            c = getbit()
+            c2 = (a >> 7) & 1
+            a = ((a << 1) | c) & 0xFF
+            a7 = ((a7 << 1) | c2) & 0xFF
+        return a
+
+    try:
+        while True:
+            if getbit() == 1:
+                if getbit() == 0:
+                    a = 1
+                    a7 = 0
+                else:
+                    a = getbits(2)
+                    if a != 3:
+                        a += 2
+                    else:
+                        a = getbits(2)
+                        if a != 3:
+                            a += 5
+                        else:
+                            a = getbits(3)
+                            if a != 7:
+                                a += 8
+                            else:
+                                a = getbits(10)
+                a9 = a7
+                a8 = a
+                dst = (dst - a8) & 0xFFFF
+                y = a8
+                while y > 0:
+                    b = getbyte()
+                    y -= 1
+                    mem[(dst + y) & 0xFFFF] = b
+                while a9 > 0:
+                    b = getbyte()
+                    dst = (dst - 256) & 0xFFFF
+                    a9 -= 1
+                    mem[(dst + 255) & 0xFFFF] = b
+                    y = 255
+                    while y > 0:
+                        b = getbyte()
+                        y -= 1
+                        mem[(dst + y) & 0xFFFF] = b
+
+            if getbit() == 0:
+                if getbit() == 0:
+                    a6 = getbits(6)
+                else:
+                    a = getbits(9) + 0x40
+                    if a >= 0x100:
+                        a &= 0xFF
+                        a7 += 1
+                    a6 = a
+                a8 = 2
+            else:
+                if getbit() == 0:
+                    a8 = 3
+                else:
+                    if getbit() == 0:
+                        a8 = 4 + getbit()
+                    else:
+                        if getbit() == 0:
+                            a8 = getbits(2) + 6
+                        else:
+                            a8 = getbits(8)
+                if getbit() == 0:
+                    base_lo, base_hi, bits = 0x20, 0x00, 8
+                else:
+                    if getbit() == 0:
+                        base_lo, base_hi, bits = 0x00, 0x00, 5
+                    else:
+                        base_lo, base_hi, bits = 0x20, 0x01, 12
+                a = getbits(bits)
+                s = a + base_lo
+                a6 = s & 0xFF
+                a7 = (a7 + base_hi + (s >> 8)) & 0xFF
+
+            f7 = (dst + (a6 | (a7 << 8)) - 1) & 0xFFFF
+            dst = (dst - a8) & 0xFFFF
+            y = a8
+            while y > 0:
+                b = mem[(f7 + y) & 0xFFFF]
+                y -= 1
+                mem[(dst + y) & 0xFFFF] = b
+    except StopIteration:
+        pass
+    return dst
+
+
+def unpack_module(data: bytes) -> tuple[bytes, bytes]:
+    mem = bytearray(65536)
+    off = 0
+    while off + 5 <= len(data):
+        fb, fc, fd, fe, ff = data[off : off + 5]
+        dst_end = fc | (fd << 8)
+        cnt = fe | (ff << 8)
+        decrunch_chunk(data[off + 5 : off + 5 + cnt], dst_end, fb, mem)
+        off += 5 + cnt
+    return bytes(mem[0x0800:0xCD00]), bytes(mem[0xD000:0xFF00])
+
+
+class _BitStreamWriter:
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.bit_byte_idx: int | None = None
+        self.bit_count = 0
+
+    def put_bit(self, b: int) -> None:
+        if self.bit_byte_idx is None or self.bit_count == 8:
+            self.bit_byte_idx = len(self.buf)
+            self.buf.append(0)
+            self.bit_count = 0
+        self.buf[self.bit_byte_idx] |= (b & 1) << (7 - self.bit_count)
+        self.bit_count += 1
+
+    def put_bits(self, val: int, n: int) -> None:
+        for i in range(n - 1, -1, -1):
+            self.put_bit((val >> i) & 1)
+
+    def put_byte(self, b: int) -> None:
+        self.buf.append(b & 0xFF)
+
+
+def _write_lz(w: _BitStreamWriter, L: int, dist: int) -> None:
+    if L == 2:
+        w.put_bit(0)
+        if dist < 64:
+            w.put_bit(0)
+            w.put_bits(dist, 6)
+        else:
+            w.put_bit(1)
+            w.put_bits(dist - 64, 9)
+    else:
+        w.put_bit(1)
+        if L == 3:
+            w.put_bit(0)
+        elif L <= 5:
+            w.put_bit(1)
+            w.put_bit(0)
+            w.put_bit(L - 4)
+        elif L <= 9:
+            w.put_bit(1)
+            w.put_bit(1)
+            w.put_bit(0)
+            w.put_bits(L - 6, 2)
+        else:
+            w.put_bit(1)
+            w.put_bit(1)
+            w.put_bit(1)
+            w.put_bits(L, 8)
+        if dist < 32:
+            w.put_bit(1)
+            w.put_bit(0)
+            w.put_bits(dist, 5)
+        elif dist < 288:
+            w.put_bit(0)
+            w.put_bits(dist - 32, 8)
+        else:
+            w.put_bit(1)
+            w.put_bit(1)
+            w.put_bits(dist - 288, 12)
+
+
+def crunch_chunk(raw_bytes: bytes, dst_end: int) -> bytes:
+    n = len(raw_bytes)
+    tokens: list = []
+    ht: dict[int, list[int]] = {}
+    pos = n
+    lit_buf: list[int] = []
+
+    def flush_lits() -> None:
+        nonlocal lit_buf
+        if not lit_buf:
+            return
+        i = 0
+        while i < len(lit_buf):
+            tokens.append(("LIT", lit_buf[i : i + 1023]))
+            i += 1023
+        lit_buf = []
+
+    def index_pos(p: int) -> None:
+        if p + 1 < n:
+            key = (raw_bytes[p] << 8) | raw_bytes[p + 1]
+            lst = ht.get(key)
+            if lst is None:
+                ht[key] = [p]
+            else:
+                lst.append(p)
+                if len(lst) > 32:
+                    del lst[:16]
+
+    while pos > 0:
+        best_len = 0
+        best_dist = 0
+        if pos >= 2 and pos < n:
+            key = (raw_bytes[pos - 2] << 8) | raw_bytes[pos - 1]
+            cands = ht.get(key)
+            if cands:
+                for cand in reversed(cands):
+                    max_l = min(255, pos, (cand + 2) - pos)
+                    if max_l < 2:
+                        continue
+                    if (cand + 2) - pos - max_l > 4383:
+                        break
+                    l = 2
+                    while l < max_l and raw_bytes[pos - 1 - l] == raw_bytes[cand + 1 - l]:
+                        l += 1
+                    dist = (cand + 2) - pos - l
+                    if l == 2 and dist > 575:
+                        continue
+                    if l >= 3 and dist > 4383:
+                        continue
+                    if l > best_len or (l == best_len and dist < best_dist):
+                        best_len = l
+                        best_dist = dist
+                        if best_len == 255:
+                            break
+        if best_len >= 2:
+            flush_lits()
+            tokens.append(("LZ", best_len, best_dist))
+            for _ in range(best_len):
+                pos -= 1
+                index_pos(pos)
+        else:
+            lit_buf.append(raw_bytes[pos - 1])
+            pos -= 1
+            index_pos(pos)
+
+    flush_lits()
+
+    w = _BitStreamWriter()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok[0] == "LIT":
+            lits = tok[1]
+            L = len(lits)
+            w.put_bit(1)
+            if L == 1:
+                w.put_bit(0)
+            elif L <= 4:
+                w.put_bit(1)
+                w.put_bits(L - 2, 2)
+            elif L <= 7:
+                w.put_bit(1)
+                w.put_bits(3, 2)
+                w.put_bits(L - 5, 2)
+            elif L <= 14:
+                w.put_bit(1)
+                w.put_bits(3, 2)
+                w.put_bits(3, 2)
+                w.put_bits(L - 8, 3)
+            else:
+                w.put_bit(1)
+                w.put_bits(3, 2)
+                w.put_bits(3, 2)
+                w.put_bits(7, 3)
+                w.put_bits(L, 10)
+            for b in lits:
+                w.put_byte(b)
+            i += 1
+            if i < len(tokens):
+                assert tokens[i][0] == "LZ"
+                _, Lz, dist = tokens[i]
+                _write_lz(w, Lz, dist)
+                i += 1
+        else:
+            w.put_bit(0)
+            _, Lz, dist = tok
+            _write_lz(w, Lz, dist)
+            i += 1
+
+    if w.bit_byte_idx is not None and w.bit_count < 8:
+        while w.bit_count < 8:
+            w.put_bit(1)
+
+    stream = bytes(w.buf)
+    cnt = len(stream)
+    header = bytes([0x80, dst_end & 0xFF, (dst_end >> 8) & 0xFF, cnt & 0xFF, (cnt >> 8) & 0xFF])
+    return header + stream
+
+
+def pack_module(mem_lo: bytes, mem_hi: bytes) -> bytes:
+    c0 = crunch_chunk(mem_lo[0x0000 : 0x7000 - 0x0800], 0x7000)
+    c1 = crunch_chunk(mem_lo[0x7000 - 0x0800 : 0xCD00 - 0x0800], 0xCD00)
+    c2 = crunch_chunk(mem_hi, 0xFF00)
+    return c0 + c1 + c2
+
+
+# ---------------------------------------------------------------------------
+# 4. Pure-Python BPS1 applier (full CRC32 verification)
+# ---------------------------------------------------------------------------
+
+def _decode_vlq(data: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 1
+    while True:
+        b = data[pos]
+        pos += 1
+        result += (b & 0x7F) * shift
+        if b & 0x80:
+            return result, pos
+        shift <<= 7
+        result += shift
+
+
+def _decode_signed_vlq(data: bytes, pos: int) -> tuple[int, int]:
+    val, pos = _decode_vlq(data, pos)
+    return (-(val >> 1) if (val & 1) else (val >> 1)), pos
+
+
+def apply_bps(source: bytes, patch: bytes) -> bytes:
+    if len(patch) < 16 or patch[:4] != b"BPS1":
+        raise ValueError("Invalid BPS header")
+    expected_patch_crc = struct.unpack_from("<I", patch, len(patch) - 4)[0]
+    actual_patch_crc = zlib.crc32(patch[:-4]) & 0xFFFFFFFF
+    if actual_patch_crc != expected_patch_crc:
+        raise ValueError("BPS patch CRC32 mismatch")
+    expected_src_crc, expected_tgt_crc = struct.unpack_from("<II", patch, len(patch) - 12)
+    if (zlib.crc32(source) & 0xFFFFFFFF) != expected_src_crc:
+        raise ValueError("BPS source CRC32 mismatch")
+
+    pos = 4
+    src_len, pos = _decode_vlq(patch, pos)
+    tgt_len, pos = _decode_vlq(patch, pos)
+    meta_len, pos = _decode_vlq(patch, pos)
+    pos += meta_len
+    if len(source) != src_len:
+        raise ValueError(f"BPS source size mismatch: expected {src_len}, got {len(source)}")
+
+    target = bytearray(tgt_len)
+    out_pos = 0
+    src_rel = 0
+    tgt_rel = 0
+    cmd_end = len(patch) - 12
+
+    while pos < cmd_end:
+        data, pos = _decode_vlq(patch, pos)
+        mode = data & 3
+        length = (data >> 2) + 1
+        if mode == 0:
+            target[out_pos : out_pos + length] = source[out_pos : out_pos + length]
+            out_pos += length
+        elif mode == 1:
+            target[out_pos : out_pos + length] = patch[pos : pos + length]
+            pos += length
+            out_pos += length
+        elif mode == 2:
+            delta, pos = _decode_signed_vlq(patch, pos)
+            src_rel += delta
+            target[out_pos : out_pos + length] = source[src_rel : src_rel + length]
+            src_rel += length
+            out_pos += length
+        elif mode == 3:
+            delta, pos = _decode_signed_vlq(patch, pos)
+            tgt_rel += delta
+            for _ in range(length):
+                target[out_pos] = target[tgt_rel]
+                tgt_rel += 1
+                out_pos += 1
+
+    if (zlib.crc32(target) & 0xFFFFFFFF) != expected_tgt_crc:
+        raise ValueError("BPS target CRC32 mismatch")
+    return bytes(target)
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Patch original Fighter Bomber (C64) Triad .d64 into the clean optimized build."
+    )
+    ap.add_argument("input_d64", help='Path to original "FighterBomber-TRI.d64"')
+    ap.add_argument(
+        "-o", "--output",
+        help="Output .d64 path. Defaults to <input_stem>_optimized.d64",
+    )
+    ap.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Overwrite the input .d64 file in place (use with caution)",
+    )
+    ap.add_argument(
+        "--allow-other-d64",
+        action="store_true",
+        help="Skip input .d64 SHA-256 check (unpacked game SHA-256 & BPS CRC32 are still verified)",
+    )
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.input_d64):
+        sys.exit(f"ERROR: Input file not found: {args.input_d64}")
+
+    with open(args.input_d64, "rb") as f:
+        d64_bytes = f.read()
+
+    d64_sha = sha256_hex(d64_bytes)
+    if d64_sha != EXPECTED_D64_SHA256 and not args.allow_other_d64:
+        sys.exit(
+            f"ERROR: Input .d64 SHA-256 does not match expected FighterBomber-TRI.d64.\n"
+            f"  Expected: {EXPECTED_D64_SHA256}\n"
+            f"  Got:      {d64_sha}\n"
+            f"If your .d64 contains the exact same Triad game files on a differently formatted disk,\n"
+            f"re-run with --allow-other-d64."
+        )
+
+    print("1/4 Extracting files from D64...")
+    orig_boot_prg = d64_find_file(d64_bytes, b"FIGHTER BOMBER")
+    orig_s1_prg = d64_find_file(d64_bytes, b"S1.")
+    orig_m1_prg = d64_find_file(d64_bytes, b"M1.")
+    orig_g1_prg = d64_find_file(d64_bytes, b"G1.")
+
+    print("2/4 Unpacking Triad/F4CG/HSCG boot & $CE00 game modules...")
+    boot_blobs = unpack_tri_boot(orig_boot_prg)
+    if sha256_hex(boot_blobs) != EXPECTED_BOOT_BLOBS_SHA256:
+        sys.exit("ERROR: Unpacked original boot segments SHA-256 mismatch!")
+
+    s1_lo, s1_hi = unpack_module(orig_s1_prg)
+    if sha256_hex(s1_lo + s1_hi) != EXPECTED_S1_ORIG_SHA256:
+        sys.exit("ERROR: Unpacked original S1 SHA-256 mismatch!")
+
+    m1_lo, m1_hi = unpack_module(orig_m1_prg)
+    if sha256_hex(m1_lo + m1_hi) != EXPECTED_M1_ORIG_SHA256:
+        sys.exit("ERROR: Unpacked original M1 SHA-256 mismatch!")
+
+    g1_lo, g1_hi = unpack_module(orig_g1_prg)
+    if sha256_hex(g1_lo + g1_hi) != EXPECTED_G1_ORIG_SHA256:
+        sys.exit("ERROR: Unpacked original G1 SHA-256 mismatch!")
+
+    print("3/4 Applying BPS optimization patches (CRC32 verified)...")
+    bps_s1 = zlib.decompress(base64.b64decode(BPS_S1_ZLIB_B64))
+    opt_s1_lo = apply_bps(s1_lo, bps_s1)
+
+    bps_g1 = zlib.decompress(base64.b64decode(BPS_G1_ZLIB_B64))
+    opt_g1 = apply_bps(g1_lo + g1_hi, bps_g1)
+    opt_g1_lo, opt_g1_hi = opt_g1[: len(g1_lo)], opt_g1[len(g1_lo) :]
+
+    print("4/4 Packing clean cracktro-free optimized D64...")
+    boot_stub = base64.b64decode(BOOT_STUB_B64)
+    opt_boot_prg = boot_stub + boot_blobs
+    opt_s1_prg = pack_module(opt_s1_lo, s1_hi)
+    opt_m1_prg = pack_module(m1_lo, m1_hi)
+    opt_g1_prg = pack_module(opt_g1_lo, opt_g1_hi)
+
+    for label, data, expected in (
+        ("boot.prg", opt_boot_prg, EXPECTED_BOOT_PRG_SHA256),
+        ("s1.prg", opt_s1_prg, EXPECTED_S1_PRG_SHA256),
+        ("m1.prg", opt_m1_prg, EXPECTED_M1_PRG_SHA256),
+        ("g1.prg", opt_g1_prg, EXPECTED_G1_PRG_SHA256),
+    ):
+        actual = sha256_hex(data)
+        if actual != expected:
+            sys.exit(f"ERROR: Final {label} SHA-256 mismatch (expected {expected}, got {actual})")
+
+    if args.in_place:
+        if args.output:
+            sys.exit("ERROR: Cannot specify both --in-place and -o/--output.")
+        out_path = args.input_d64
+    elif args.output:
+        out_path = args.output
+    else:
+        stem, _ = os.path.splitext(args.input_d64)
+        out_path = f"{stem}_optimized.d64"
+
+    opt_d64 = d64_build(
+        [
+            (b"FIGHTER BOMBER", opt_boot_prg),
+            (b"S1.", opt_s1_prg),
+            (b"M1.", opt_m1_prg),
+            (b"G1.", opt_g1_prg),
+        ]
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(opt_d64)
+    used_blocks = sum((len(p) + 253) // 254 for p in (opt_boot_prg, opt_s1_prg, opt_m1_prg, opt_g1_prg))
+    print(
+        f"Wrote patched D64: {out_path} ({len(opt_d64)} bytes, "
+        f"{used_blocks} blocks used, {664 - used_blocks} blocks free)"
+    )
+    print("Done! Ready to run in VICE (x64sc) or on a real PAL C64.")
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,28 @@ Unlike *Stunt Car Racer* (whose clock is frame-based), *Fighter Bomber*'s simula
 
 https://github.com/user-attachments/assets/eee21842-3a5b-43a9-8a0b-8476fc6cece4
 
+## Try It Yourself (Patch Your Copy)
+
+Because *Fighter Bomber* is copyrighted software, this repository does not distribute the game binary or disassembly. Instead, [`fighter_bomber_patcher.py`](fighter_bomber_patcher.py) is a self-contained Python 3 patcher (standard library only — no external tools required) that unpacks your own original `.d64` disk image locally, strips the Triad/F4CG cracktros, applies embedded CRC32-verified BPS patches, and writes a clean, optimized 1541 `.d64`.
+
+### Requirements
+
+- Python 3.10+
+- Your original `FighterBomber-TRI.d64` image
+  - Expected SHA-256: `6a67519b2cf0d0fcba7eb6803aa5a9b315dd614f8e37e07da449ba3a0f2b5380`
+
+### Usage
+
+```sh
+# Create a patched .d64 (writes "FighterBomber-TRI_optimized.d64")
+python3 fighter_bomber_patcher.py FighterBomber-TRI.d64
+
+# Or specify an explicit output .d64 path:
+python3 fighter_bomber_patcher.py FighterBomber-TRI.d64 -o FighterBomber-opt.d64
+```
+
+The patched `.d64` leaves 50 blocks free so in-game pilot saves work normally. Run the output in VICE (`x64sc FighterBomber-opt.d64`) or on a real PAL C64 (`LOAD"*",8,1` then `RUN`).
+
 ## Goal
 
 Make the original 1989 C64 version run noticeably faster on real 6510 hardware while keeping the game 100% faithful to the original:
